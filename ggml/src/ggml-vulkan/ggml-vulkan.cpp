@@ -1924,6 +1924,24 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device) {
     return major > 2 || (major == 2 && build >= 416);
 }
 
+// NariQ trellis coded linear (GGML_OP_TRELLIS) push constants.
+// Layouts must match the push_constant blocks in vulkan-shaders/trellis_*.comp.
+struct vk_trellis_in_push_constants {
+    uint32_t K, first, use_pin, batch;
+    uint64_t ne1, ne2, nb1, nb2, nb3;
+};
+struct vk_trellis_out_push_constants {
+    uint32_t N, first, use_pout, batch;
+};
+struct vk_trellis_side_push_constants {
+    uint32_t n, len, run, m, h, shards, nparts, inverse;
+    int32_t parts[8];
+    float scale;
+};
+struct vk_trellis_product_push_constants {
+    uint32_t K, N, batch, bits;
+};
+
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -3716,6 +3734,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_add_id_f32, "add_id_f32", add_id_f32_len, add_id_f32_data, "main", 4, sizeof(vk_op_add_id_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_acc_f32, "acc_f32", acc_f32_len, acc_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {0, 1}, 1);
+
+    // NariQ trellis coded linear
+    ggml_vk_create_pipeline(device, device->pipeline_trellis_input, "trellis_input", trellis_input_len, trellis_input_data, "main", 4, sizeof(vk_trellis_in_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_trellis_output, "trellis_output", trellis_output_len, trellis_output_data, "main", 4, sizeof(vk_trellis_out_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_trellis_side_block, "trellis_side_block", trellis_side_block_len, trellis_side_block_data, "main", 1, sizeof(vk_trellis_side_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_trellis_side_cross, "trellis_side_cross", trellis_side_cross_len, trellis_side_cross_data, "main", 2, sizeof(vk_trellis_side_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_trellis_side_butterfly, "trellis_side_butterfly", trellis_side_butterfly_len, trellis_side_butterfly_data, "main", 1, sizeof(vk_trellis_side_push_constants), {256, 1, 1}, {}, 1);
+#define GGML_VK_TRELLIS_PRODUCT_PIPELINE(B) \
+    ggml_vk_create_pipeline(device, device->pipeline_trellis_product[B-1], "trellis_product_" #B, trellis_product_##B##_len, trellis_product_##B##_data, "main", 4, sizeof(vk_trellis_product_push_constants), {128, 1, 1}, {}, 1);
+    GGML_VK_TRELLIS_PRODUCT_PIPELINE(1)
+    GGML_VK_TRELLIS_PRODUCT_PIPELINE(2)
+    GGML_VK_TRELLIS_PRODUCT_PIPELINE(3)
+    GGML_VK_TRELLIS_PRODUCT_PIPELINE(4)
+    GGML_VK_TRELLIS_PRODUCT_PIPELINE(5)
+    GGML_VK_TRELLIS_PRODUCT_PIPELINE(6)
+#undef GGML_VK_TRELLIS_PRODUCT_PIPELINE
     ggml_vk_create_pipeline(device, device->pipeline_set_f32, "set_f32", acc_f32_len, acc_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {0, 0}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_concat_i8, "concat_i8", concat_i8_len, concat_i8_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
@@ -11725,6 +11759,137 @@ void ggml_vk_glu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_t
         });
 }
 
+// NariQ trellis coded linear. Ports ggml-metal ggml_metal_op_trellis (correctness
+// baseline: serial-K product kernel; speed variants are a later milestone).
+#define GGML_VK_TRELLIS_BATCH 32
+
+static bool ggml_vk_trellis_supported(const vk_device & device, const ggml_tensor * op) {
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * x = op->src[1];
+    const int32_t * d = (const int32_t *) op->op_params;
+    if (!device->shader_int64 || !w || !x || !ggml_is_trellis_type(w->type) || !ggml_is_matrix(w) ||
+            x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->ne[0] != w->ne[0] ||
+            op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) ||
+            w->ne[0] > INT32_MAX/2 || w->ne[1] > INT32_MAX/2 || ggml_nrows(x) > INT32_MAX ||
+            d[6] < 0 || d[6] > 8 || !ggml_trellis_desc_supported(w->ne[0], w->ne[1], d, 7 + d[6])) {
+        return false;
+    }
+    const ggml_type types[] = {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, GGML_TYPE_I32};
+    const int64_t sizes[] = {w->ne[0]/16, w->ne[0], w->ne[1], w->ne[0], w->ne[1]};
+    for (int i = 0; i < 5; ++i) {
+        const ggml_tensor * t = op->src[i + 2];
+        if (!t) {
+            if (i < 3) { return false; }
+            continue;
+        }
+        if (t->type != types[i] || !ggml_is_contiguous(t) || ggml_nelements(t) != sizes[i]) {
+            return false;
+        }
+    }
+    return ggml_is_contiguous(w);
+}
+
+// One side transform (forward or inverse) over `batch` vectors of length n,
+// ping-ponging between data and tmp like the Metal host code.
+static void ggml_vk_trellis_side(ggml_backend_vk_context * ctx, vk_context& subctx,
+        vk_subbuffer data, vk_subbuffer tmp, uint32_t n, uint32_t batch,
+        int kind, int block, int shards, const int32_t * parts, int nparts, bool inverse) {
+    if (kind == 0) { return; }
+    vk_trellis_side_push_constants a = {};
+    a.n = n;
+    a.inverse = inverse ? 1 : 0;
+    a.len = kind == 1 ? (uint32_t)block : n/(uint32_t)shards;
+    a.shards = kind == 1 ? n/(uint32_t)block : (uint32_t)shards;
+    a.m = kind == 1 ? 1 : (uint32_t)ggml_trellis_hadfull_m(a.len);
+    a.run = a.len/a.m;
+    a.nparts = kind == 2 ? (uint32_t)nparts : 0;
+    for (int i = 0; i < nparts && kind == 2; ++i) { a.parts[i] = parts[i]; }
+    if (kind == 1 && block <= 4096) {
+        a.scale = (float)std::pow((double)block, -0.5);
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_side_block, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_trellis_side_block, { data }, a, { 256u*(n/(uint32_t)block), batch, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+        return;
+    }
+    auto cross = [&]() {
+        if (a.m == 1) { return; }
+        a.scale = (float)std::pow((double)a.m, -0.5);
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_side_cross, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_trellis_side_cross, { data, tmp }, a, { a.len, a.shards, batch });
+        ggml_vk_sync_buffers(ctx, subctx);
+        std::swap(data, tmp);
+    };
+    if (inverse) { cross(); }
+    for (a.h = 1; a.h < a.run; a.h *= 2) {
+        a.scale = a.h == a.run/2 ? (float)std::pow((double)a.run, -0.5) : 1.0f;
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_side_butterfly, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_trellis_side_butterfly, { data }, a, { a.len/2, a.shards, batch });
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+    if (!inverse) { cross(); }
+}
+
+static void ggml_vk_trellis(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * x = dst->src[1];
+    const int32_t * d = (const int32_t *) dst->op_params;
+    const uint32_t K = (uint32_t)w->ne[0];
+    const uint32_t N = (uint32_t)w->ne[1];
+    const uint32_t bits = (uint32_t)(w->type - GGML_TYPE_TRL1 + 1);
+    const int64_t tokens = ggml_nrows(x);
+    const uint32_t cap = (uint32_t)std::min<int64_t>(tokens, GGML_VK_TRELLIS_BATCH);
+
+    vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w, true);
+    vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x, true);
+    vk_subbuffer scales_buf = ggml_vk_tensor_subbuffer(ctx, dst->src[2], true);
+    vk_subbuffer pre_buf = ggml_vk_tensor_subbuffer(ctx, dst->src[3], true);
+    vk_subbuffer post_buf = ggml_vk_tensor_subbuffer(ctx, dst->src[4], true);
+    // pin/pout are optional; bind a same-sized dummy when absent (never read)
+    vk_subbuffer pin_buf = dst->src[5] ? ggml_vk_tensor_subbuffer(ctx, dst->src[5], true) : pre_buf;
+    vk_subbuffer pout_buf = dst->src[6] ? ggml_vk_tensor_subbuffer(ctx, dst->src[6], true) : post_buf;
+    vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    // Scratch: in, in_tmp, out, out_tmp (each 256B-aligned), reused per token chunk.
+    const size_t in_sz = ROUNDUP_POW2(size_t(cap)*K*sizeof(float), 256);
+    const size_t out_sz = ROUNDUP_POW2(size_t(cap)*N*sizeof(float), 256);
+    vk_buffer scratch = ggml_vk_create_buffer_check(ctx->device, 2*(in_sz + out_sz),
+        vk::MemoryPropertyFlagBits::eDeviceLocal, vk::MemoryPropertyFlagBits::eHostVisible);
+    vk_subbuffer in_buf  { scratch, 0, in_sz };
+    vk_subbuffer in_tmp  { scratch, in_sz, in_sz };
+    vk_subbuffer out_buf { scratch, 2*in_sz, out_sz };
+    vk_subbuffer out_tmp { scratch, 2*in_sz + out_sz, out_sz };
+
+    for (int64_t first = 0; first < tokens; first += GGML_VK_TRELLIS_BATCH) {
+        const uint32_t batch = (uint32_t)std::min<int64_t>(tokens - first, GGML_VK_TRELLIS_BATCH);
+
+        const vk_trellis_in_push_constants pc_in = {
+            K, (uint32_t)first, dst->src[5] ? 1u : 0u, batch,
+            (uint64_t)x->ne[1], (uint64_t)x->ne[2],
+            (uint64_t)x->nb[1], (uint64_t)x->nb[2], (uint64_t)x->nb[3],
+        };
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_input, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_trellis_input,
+            { x_buf, pre_buf, pin_buf, in_buf }, pc_in, { K, batch, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+
+        ggml_vk_trellis_side(ctx, subctx, in_buf, in_tmp, K, batch, d[3], d[4], d[5], nullptr, 0, false);
+
+        const vk_trellis_product_push_constants pc_p = { K, N, batch, bits };
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_product[bits-1], 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_trellis_product[bits-1],
+            { w_buf, scales_buf, in_buf, out_buf }, pc_p, { N, batch, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+
+        ggml_vk_trellis_side(ctx, subctx, out_buf, out_tmp, N, batch, d[0], d[1], d[2], d + 7, d[6], true);
+
+        const vk_trellis_out_push_constants pc_out = { N, (uint32_t)first, dst->src[6] ? 1u : 0u, batch };
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_output, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_trellis_output,
+            { out_buf, post_buf, pout_buf, dst_buf }, pc_out, { N, batch, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+}
+
 void ggml_vk_soft_max(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, ggml_tensor * dst) {
     float * op_params = (float *)dst->op_params;
 
@@ -13265,6 +13430,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
     case GGML_OP_ROPE_BACK:
         ggml_vk_rope(ctx, compute_ctx, cgraph, node_idx, true);
+
+        break;
+    case GGML_OP_TRELLIS:
+        ggml_vk_trellis(ctx, compute_ctx, node);
 
         break;
     case GGML_OP_ARGSORT:
@@ -16799,6 +16968,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 ggml_is_contiguous(op->src[0]) &&
                 ggml_is_contiguous(op->src[1]) &&
                 ggml_is_contiguous(op);
+        case GGML_OP_TRELLIS:
+            return ggml_vk_trellis_supported(device, op);
         default:
             return false;
     }

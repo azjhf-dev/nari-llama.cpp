@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: MIT
+// NariQ trellis side transform: full in-shared-memory Hadamard over one block.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BLOCK_MAX = 4096;
+
+layout(set=0, binding=0, std430) buffer V { float v[]; };
+
+layout(push_constant) uniform Params {
+    uint n; uint len; uint run; uint m;
+    uint h; uint shards; uint nparts; uint inverse;
+    int parts[8];
+    float scale;
+} p;
+
+shared float values[BLOCK_MAX];
+
+void main() {
+    const uint group = gl_WorkGroupID.x;    // which block along the vector
+    const uint token = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint64_t base = uint64_t(token)*p.n + uint64_t(group)*p.len;
+    for (uint i = tid; i < p.len; i += 256) { values[i] = v[uint(base) + i]; }
+    barrier();
+    for (uint hh = 1; hh < p.len; hh *= 2) {
+        for (uint j = tid; j < p.len/2; j += 256) {
+            const uint i = (j/hh)*(2*hh) + j%hh;
+            const float x = values[i], y = values[i + hh];
+            values[i] = x + y;
+            values[i + hh] = x - y;
+        }
+        barrier();
+    }
+    for (uint i = tid; i < p.len; i += 256) { v[uint(base) + i] = values[i]*p.scale; }
+}

@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: MIT
+// NariQ trellis coded linear: input gather + prescales.
+// Ported from ggml-metal kernels/trellis.metal (Nari Labs, see NOTICE).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256) in;
+
+layout(set=0, binding=0, std430) readonly buffer X { float x[]; };
+layout(set=0, binding=1, std430) readonly buffer Pre { float pre[]; };
+layout(set=0, binding=2, std430) readonly buffer Pin { int pin[]; };
+layout(set=0, binding=3, std430) writeonly buffer Dst { float dst[]; };
+
+layout(push_constant) uniform Params {
+    uint K; uint first; uint use_pin; uint batch;
+    uint64_t ne1; uint64_t ne2;
+    uint64_t nb1; uint64_t nb2; uint64_t nb3;
+} p;
+
+void main() {
+    const uint k = gl_GlobalInvocationID.x;
+    const uint token = gl_GlobalInvocationID.y;
+    if (k >= p.K || token >= p.batch) return;
+    const uint64_t c = p.first + token;
+    const uint64_t byte_off = (c % p.ne1)*p.nb1 + ((c / p.ne1) % p.ne2)*p.nb2 + (c / (p.ne1*p.ne2))*p.nb3;
+    const uint src = p.use_pin != 0 ? uint(pin[k]) : k;
+    // x bound as raw f32 view; nb* are byte strides
+    const float v = x[uint(byte_off/4) + src];
+    dst[uint(uint64_t(token)*p.K) + k] = v*pre[k];
+}

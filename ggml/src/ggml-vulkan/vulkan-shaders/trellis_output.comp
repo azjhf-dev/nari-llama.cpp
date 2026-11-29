@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: MIT
+// NariQ trellis coded linear: output gather + postscales into dst rows.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256) in;
+
+layout(set=0, binding=0, std430) readonly buffer Y { float y[]; };
+layout(set=0, binding=1, std430) readonly buffer Post { float post[]; };
+layout(set=0, binding=2, std430) readonly buffer Pout { int pout[]; };
+layout(set=0, binding=3, std430) writeonly buffer Dst { float dst[]; };
+
+layout(push_constant) uniform Params {
+    uint N; uint first; uint use_pout; uint batch;
+} p;
+
+void main() {
+    const uint n = gl_GlobalInvocationID.x;
+    const uint token = gl_GlobalInvocationID.y;
+    if (n >= p.N || token >= p.batch) return;
+    const uint j = p.use_pout != 0 ? uint(pout[n]) : n;
+    dst[uint(uint64_t(p.first + token)*p.N) + n] = y[uint(uint64_t(token)*p.N) + j]*post[j];
+}

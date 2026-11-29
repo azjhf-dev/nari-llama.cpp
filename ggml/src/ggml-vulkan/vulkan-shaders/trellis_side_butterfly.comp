@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: MIT
+// NariQ trellis side transform: one Hadamard butterfly pass over shards.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256) in;
+
+layout(set=0, binding=0, std430) buffer V { float v[]; };
+
+layout(push_constant) uniform Params {
+    uint n; uint len; uint run; uint m;
+    uint h; uint shards; uint nparts; uint inverse;
+    int parts[8];
+    float scale;
+} p;
+
+// Map a logical whole-slice index back to the fused parts' stored order.
+uint stored(uint l, uint shard) {
+    if (p.nparts == 0) return shard*p.len + l;
+    uint start = 0;
+    for (uint q = 0; q < p.nparts; ++q) {
+        const uint size = uint(p.parts[q])/p.shards;
+        if (l < size) return start + shard*size + l;
+        l -= size;
+        start += uint(p.parts[q]);
+    }
+    return start;
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint shard = gl_GlobalInvocationID.y;
+    const uint token = gl_GlobalInvocationID.z;
+    if (i >= p.len/2) return;
+    const uint l = (i/p.h)*(2*p.h) + i%p.h;
+    const uint j = uint(uint64_t(token)*p.n) + stored(l, shard);
+    const uint k = uint(uint64_t(token)*p.n) + stored(l + p.h, shard);
+    const float x = v[j], y = v[k];
+    v[j] = (x + y)*p.scale;
+    v[k] = (x - y)*p.scale;
+}

@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MIT
+// NariQ trellis coded product: correctness baseline (one thread per row,
+// serial K loop). Tile decode matches ggml-metal kernels/trellis.metal and
+// the lavapipe-validated nariq/rdna3/shaders/product.comp. Speed work is a
+// later milestone (subgroup tiles / coopmat).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#ifndef BITS
+#define BITS 1
+#endif
+
+layout(local_size_x = 128) in;
+
+layout(set=0, binding=0, std430) readonly buffer Codes { uint codes[]; };
+layout(set=0, binding=1, std430) readonly buffer Scales { uint scales[]; }; // packed f16 pairs
+layout(set=0, binding=2, std430) readonly buffer In { float xin[]; };
+layout(set=0, binding=3, std430) writeonly buffer Out { float yout[]; };
+
+layout(push_constant) uniform Params {
+    uint K; uint N; uint batch; uint bits;
+} p;
+
+float decode_value(uint row, uint col) {
+    const uint r = row % 16, c = col % 16;
+    const uint index = 8*(4*(r%8) + (c%8)/2) + 4*(r/8) + 2*(c/8) + c%2;
+    const uint count = 8*p.bits;
+    const uint start = ((index + 1)*p.bits + 256*p.bits - 16) % (256*p.bits);
+    const uint word = start/32, offset = start%32;
+    const uint base = uint((uint64_t(row/16)*(p.K/16) + col/16)*count);
+    const uint hi = codes[base + word], lo = codes[base + (word+1)%count];
+    uint state;
+    if (offset <= 16) state = hi >> (16-offset);
+    else state = (hi << (offset-16)) | (lo >> (48-offset));
+    const uint h = (state & 65535u)*0x83DCD12Du;
+    return float(int(((h>>2)&63u) + ((h>>10)&63u) + ((h>>18)&63u) + ((h>>26)&63u)) - 126);
+}
+
+void main() {
+    const uint row = gl_GlobalInvocationID.x;
+    const uint token = gl_GlobalInvocationID.y;
+    if (row >= p.N || token >= p.batch) return;
+    precise float sum = 0.0;
+    for (uint col = 0; col < p.K; ++col) {
+        const vec2 s = unpackHalf2x16(scales[(col/16)/2]);
+        const float scale = ((col/16)%2 == 0) ? s.x : s.y;
+        sum += decode_value(row, col)*scale*xin[uint(uint64_t(token)*p.K) + col];
+    }
+    yout[uint(uint64_t(token)*p.N) + row] = sum;
+}
