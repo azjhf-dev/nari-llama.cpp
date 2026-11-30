@@ -11792,7 +11792,7 @@ static bool ggml_vk_trellis_supported(const vk_device & device, const ggml_tenso
 // One side transform (forward or inverse) over `batch` vectors of length n,
 // ping-ponging between data and tmp like the Metal host code.
 static void ggml_vk_trellis_side(ggml_backend_vk_context * ctx, vk_context& subctx,
-        vk_subbuffer data, vk_subbuffer tmp, uint32_t n, uint32_t batch,
+        vk_subbuffer & data, vk_subbuffer & tmp, uint32_t n, uint32_t batch,
         int kind, int block, int shards, const int32_t * parts, int nparts, bool inverse) {
     if (kind == 0) { return; }
     vk_trellis_side_push_constants a = {};
@@ -11850,10 +11850,17 @@ static void ggml_vk_trellis(ggml_backend_vk_context * ctx, vk_context& subctx, g
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
 
     // Scratch: in, in_tmp, out, out_tmp (each 256B-aligned), reused per token chunk.
+    // Lives on the pooled vk_context (like prealloc_x): a local would free the
+    // Vulkan buffer while recorded async commands still reference it.
     const size_t in_sz = ROUNDUP_POW2(size_t(cap)*K*sizeof(float), 256);
     const size_t out_sz = ROUNDUP_POW2(size_t(cap)*N*sizeof(float), 256);
-    vk_buffer scratch = ggml_vk_create_buffer_check(ctx->device, 2*(in_sz + out_sz),
-        vk::MemoryPropertyFlagBits::eDeviceLocal, vk::MemoryPropertyFlagBits::eHostVisible);
+    const size_t need = 2*(in_sz + out_sz);
+    if (ctx->trellis_scratch_size < need) {
+        ctx->trellis_scratch = ggml_vk_create_buffer_check(ctx->device, need,
+            vk::MemoryPropertyFlagBits::eDeviceLocal, vk::MemoryPropertyFlagBits::eHostVisible);
+        ctx->trellis_scratch_size = need;
+    }
+    vk_buffer scratch = ctx->trellis_scratch;
     vk_subbuffer in_buf  { scratch, 0, in_sz };
     vk_subbuffer in_tmp  { scratch, in_sz, in_sz };
     vk_subbuffer out_buf { scratch, 2*in_sz, out_sz };

@@ -5,6 +5,7 @@
 // later milestone (subgroup tiles / coopmat).
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #ifndef BITS
 #define BITS 1
@@ -13,7 +14,7 @@
 layout(local_size_x = 128) in;
 
 layout(set=0, binding=0, std430) readonly buffer Codes { uint codes[]; };
-layout(set=0, binding=1, std430) readonly buffer Scales { uint scales[]; }; // packed f16 pairs
+layout(set=0, binding=1, std430) readonly buffer Scales { float16_t scales[]; }; // one f16 per 16-wide chunk; scalar loads stay in bounds for odd K/16
 layout(set=0, binding=2, std430) readonly buffer In { float xin[]; };
 layout(set=0, binding=3, std430) writeonly buffer Out { float yout[]; };
 
@@ -42,8 +43,7 @@ void main() {
     if (row >= p.N || token >= p.batch) return;
     precise float sum = 0.0;
     for (uint col = 0; col < p.K; ++col) {
-        const vec2 s = unpackHalf2x16(scales[(col/16)/2]);
-        const float scale = ((col/16)%2 == 0) ? s.x : s.y;
+        const float scale = float(scales[col/16]);
         sum += decode_value(row, col)*scale*xin[uint(uint64_t(token)*p.K) + col];
     }
     yout[uint(uint64_t(token)*p.N) + row] = sum;
