@@ -3742,7 +3742,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_trellis_side_cross, "trellis_side_cross", trellis_side_cross_len, trellis_side_cross_data, "main", 2, sizeof(vk_trellis_side_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_trellis_side_butterfly, "trellis_side_butterfly", trellis_side_butterfly_len, trellis_side_butterfly_data, "main", 1, sizeof(vk_trellis_side_push_constants), {256, 1, 1}, {}, 1);
 #define GGML_VK_TRELLIS_PRODUCT_PIPELINE(B) \
-    ggml_vk_create_pipeline(device, device->pipeline_trellis_product[B-1], "trellis_product_" #B, trellis_product_##B##_len, trellis_product_##B##_data, "main", 4, sizeof(vk_trellis_product_push_constants), {128, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_trellis_product[B-1], "trellis_product_" #B, trellis_product_##B##_len, trellis_product_##B##_data, "main", 4, sizeof(vk_trellis_product_push_constants), {256, 1, 1}, {}, 1);
     GGML_VK_TRELLIS_PRODUCT_PIPELINE(1)
     GGML_VK_TRELLIS_PRODUCT_PIPELINE(2)
     GGML_VK_TRELLIS_PRODUCT_PIPELINE(3)
@@ -11884,7 +11884,7 @@ static void ggml_vk_trellis(ggml_backend_vk_context * ctx, vk_context& subctx, g
         const vk_trellis_product_push_constants pc_p = { K, N, batch, bits };
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_product[bits-1], 1);
         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_trellis_product[bits-1],
-            { w_buf, scales_buf, in_buf, out_buf }, pc_p, { N, batch, 1 });
+            { w_buf, scales_buf, in_buf, out_buf }, pc_p, { ((N + 15)/16)*256, batch, 1 });
         ggml_vk_sync_buffers(ctx, subctx);
 
         ggml_vk_trellis_side(ctx, subctx, out_buf, out_tmp, N, batch, d[0], d[1], d[2], d + 7, d[6], true);
