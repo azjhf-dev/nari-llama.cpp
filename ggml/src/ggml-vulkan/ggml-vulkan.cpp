@@ -11884,7 +11884,7 @@ static void ggml_vk_trellis(ggml_backend_vk_context * ctx, vk_context& subctx, g
         const vk_trellis_product_push_constants pc_p = { K, N, batch, bits };
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_product[bits-1], 1);
         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_trellis_product[bits-1],
-            { w_buf, scales_buf, in_buf, out_buf }, pc_p, { ((N + 15)/16)*256, batch, 1 });
+            { w_buf, scales_buf, in_buf, out_buf }, pc_p, { ((N + 15)/16)*256, (batch + 3)/4, 1 });
         ggml_vk_sync_buffers(ctx, subctx);
 
         ggml_vk_trellis_side(ctx, subctx, out_buf, out_tmp, N, batch, d[0], d[1], d[2], d + 7, d[6], true);

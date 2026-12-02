@@ -37,28 +37,37 @@ float decode_value(uint row, uint col) {
     return float(int(((h>>2)&63u) + ((h>>10)&63u) + ((h>>18)&63u) + ((h>>26)&63u)) - 126);
 }
 
-shared float partial[256];
+#define TB 4  // tokens per workgroup: each code word is decoded once and reused
 
-// One workgroup = one 16-row tile band x one token. Thread (r,c) walks its
+shared float partial[TB][256];
+
+// One workgroup = one 16-row tile band x TB tokens. Thread (r,c) walks its
 // column c of every 16-wide chunk, then the 16 column lanes of each row reduce.
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint r = tid/16, c = tid%16;
     const uint row = gl_WorkGroupID.x*16 + r;
-    const uint token = gl_WorkGroupID.y;
-    const bool live = row < p.N && token < p.batch;
-    float sum = 0.0;
+    const uint t0 = gl_WorkGroupID.y*TB;
+    const bool live = row < p.N;
+    float sum[TB];
+    for (uint t = 0; t < TB; ++t) { sum[t] = 0.0; }
     if (live) {
         for (uint ch = 0; ch < p.K/16; ++ch) {
             const uint col = ch*16 + c;
-            sum += decode_value(row, col)*float(scales[ch])*xin[uint(uint64_t(token)*p.K) + col];
+            const float w = decode_value(row, col)*float(scales[ch]);
+            for (uint t = 0; t < TB; ++t) {
+                if (t0 + t < p.batch) { sum[t] += w*xin[uint(uint64_t(t0 + t)*p.K) + col]; }
+            }
         }
     }
-    partial[tid] = sum;
+    for (uint t = 0; t < TB; ++t) { partial[t][tid] = sum[t]; }
     barrier();
     if (c == 0 && live) {
-        float total = 0.0;
-        for (uint i = 0; i < 16; ++i) { total += partial[r*16 + i]; }
-        yout[uint(uint64_t(token)*p.N) + row] = total;
+        for (uint t = 0; t < TB; ++t) {
+            if (t0 + t >= p.batch) { break; }
+            float total = 0.0;
+            for (uint i = 0; i < 16; ++i) { total += partial[t][r*16 + i]; }
+            yout[uint(uint64_t(t0 + t)*p.N) + row] = total;
+        }
     }
 }
