@@ -6,6 +6,8 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 #ifndef BITS
 #define BITS 1
@@ -39,10 +41,17 @@ float decode_value(uint row, uint col) {
 
 #define TB 4  // tokens per workgroup: each code word is decoded once and reused
 
-shared float partial[TB][256];
+// Half sums per row per token: two 8-lane segments x 16 rows.
+shared float partial[TB][32];
+shared float fallback[TB][256];
 
 // One workgroup = one 16-row tile band x TB tokens. Thread (r,c) walks its
-// column c of every 16-wide chunk, then the 16 column lanes of each row reduce.
+// column c of every 16-wide chunk. The 16 column lanes of a row are
+// consecutive (tid = r*16 + c). With subgroupSize >= 8, a shuffle-XOR over
+// the low 3 lane bits reduces each 8-lane half-row in registers (valid for
+// any subgroup size that is a multiple of 8); the two halves then combine
+// through shared memory. Below 8 lanes per subgroup (not expected on any
+// shipping Vulkan device), fall back to a full shared-memory reduction.
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint r = tid/16, c = tid%16;
@@ -60,14 +69,31 @@ void main() {
             }
         }
     }
-    for (uint t = 0; t < TB; ++t) { partial[t][tid] = sum[t]; }
-    barrier();
-    if (c == 0 && live) {
+    // No early return above: every thread reaches the shuffles and barriers,
+    // so dead rows (row >= p.N) and partial token batches stay correct.
+    if (gl_SubgroupSize >= 8) {
         for (uint t = 0; t < TB; ++t) {
-            if (t0 + t >= p.batch) { break; }
-            float total = 0.0;
-            for (uint i = 0; i < 16; ++i) { total += partial[t][r*16 + i]; }
-            yout[uint(uint64_t(t0 + t)*p.N) + row] = total;
+            float v = sum[t];
+            for (uint i = 4; i >= 1; i >>= 1) { v += subgroupShuffleXor(v, i); }
+            if ((c & 7) == 0) { partial[t][r*2 + c/8] = v; }
+        }
+        barrier();
+        if (c == 0 && live) {
+            for (uint t = 0; t < TB; ++t) {
+                if (t0 + t >= p.batch) { break; }
+                yout[uint(uint64_t(t0 + t)*p.N) + row] = partial[t][r*2] + partial[t][r*2 + 1];
+            }
+        }
+    } else {
+        for (uint t = 0; t < TB; ++t) { fallback[t][tid] = sum[t]; }
+        barrier();
+        if (c == 0 && live) {
+            for (uint t = 0; t < TB; ++t) {
+                if (t0 + t >= p.batch) { break; }
+                float total = 0.0;
+                for (uint i = 0; i < 16; ++i) { total += fallback[t][r*16 + i]; }
+                yout[uint(uint64_t(t0 + t)*p.N) + row] = total;
+            }
         }
     }
 }
